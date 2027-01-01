@@ -18,7 +18,10 @@ from ingest.adapters.orchard_adapter import (
 from ingest.logging_utils import hash_identifier, log_safe, new_correlation_id
 from ingest.models import (
     AuditLog,
+    CareGap,
+    CareGapLedger,
     DLQRecord,
+    GoldenMember,
     IngestRun,
     MemberLink,
     MetadataSnapshot,
@@ -449,6 +452,31 @@ def run_ingest_pipeline(
 
             record_claim_gap_event(tenant_id, link.golden_member, claim_rec, recompute=False)
             gaps_to_recompute[(link.golden_member.pk, claim_rec.measure_code)] = link.golden_member
+
+        # Crash-recovery: ensure any (golden_member, measure_code) present in CareGapLedger
+        # but missing from materialized CareGap (e.g. after a killed worker) is recomputed.
+        ledger_pairs = set(
+            CareGapLedger.objects.filter(tenant_id=tenant_id).values_list(
+                "golden_member_id", "measure_code"
+            )
+        )
+        materialized_pairs = set(
+            CareGap.objects.filter(tenant_id=tenant_id).values_list(
+                "golden_member_id", "measure_code"
+            )
+        )
+        missing_pairs = ledger_pairs - materialized_pairs
+        if missing_pairs:
+            missing_goldens = {
+                g.pk: g
+                for g in GoldenMember.objects.filter(
+                    tenant_id=tenant_id, pk__in=[gid for gid, _ in missing_pairs]
+                )
+            }
+            for gid, mcode in missing_pairs:
+                golden_obj = missing_goldens.get(gid)
+                if golden_obj is not None:
+                    gaps_to_recompute[(gid, mcode)] = golden_obj
 
         # Recompute each affected (golden_member, measure_code) once per batch.
         for (_, measure_code), golden in gaps_to_recompute.items():
