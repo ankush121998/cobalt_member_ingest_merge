@@ -13,9 +13,11 @@ from ingest.views import (
     MetricsView,
     OutreachOutcomeView,
     ReadinessView,
+    RootInfoView,
 )
 
 urlpatterns = [
+    path("", RootInfoView.as_view(), name="root-info"),
     path("health", HealthView.as_view(), name="health"),
     path("ready", ReadinessView.as_view(), name="ready"),
     path("metrics", MetricsView.as_view(), name="metrics"),

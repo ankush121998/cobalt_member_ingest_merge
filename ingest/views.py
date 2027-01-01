@@ -44,6 +44,34 @@ from ingest.services.query import (
 from ingest.time_utils import TimestampParseError, parse_to_utc
 
 
+class RootInfoView(APIView):
+    """PHI-free landing endpoint describing available service routes."""
+
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request: Request) -> Response:
+        return Response(
+            {
+                "service": "Cobalt Springs Member Ingest & Merge Service",
+                "status": "ok",
+                "endpoints": {
+                    "health": "GET /health",
+                    "ready": "GET /ready",
+                    "member_lookup": "GET /v1/members/<golden_id>",
+                    "member_search": "POST /v1/members/search",
+                    "eligible_outreach": "GET /v1/outreach/eligible?measure=BCS-E|COL-E",
+                    "consent": "POST /v1/members/<golden_id>/consent",
+                    "outcomes": "POST /v1/members/<golden_id>/outcomes",
+                    "admin_status": "GET /v1/admin/status",
+                    "metrics": "GET /metrics",
+                    "ingest_run": "POST /v1/ingest/run",
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 class HealthView(APIView):
     """Liveness probe (unauthenticated, no DB hit, zero PHI)."""
 

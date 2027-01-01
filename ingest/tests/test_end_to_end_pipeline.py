@@ -513,6 +513,9 @@ def test_health_ready_search_admin_status_and_metrics() -> None:
     )
 
     api = APIClient()
+    root_resp = api.get("/")
+    assert root_resp.status_code == 200
+    assert json.loads(root_resp.content)["status"] == "ok"
     assert api.get("/health").status_code == 200
     assert json.loads(api.get("/health").content) == {"status": "ok"}
 
