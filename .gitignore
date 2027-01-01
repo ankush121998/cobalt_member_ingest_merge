@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment & secrets
+.env
+*.local.env
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Logs & temporary exports (never commit PHI/exports)
+*.log
+*.csv
+tmp/
