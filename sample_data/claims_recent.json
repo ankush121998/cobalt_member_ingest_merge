@@ -1,0 +1,52 @@
+{
+  "results": [
+    {
+      "claim_id": "SYN-C-5001",
+      "member_key": "SYN-M-000101",
+      "source": "orchard",
+      "measure": "BCS-E",
+      "claim_status": "paid",
+      "qualifying": true,
+      "service_date": "2026-12-23",
+      "event_time": "2026-12-24T18:00:00Z"
+    },
+    {
+      "claim_id": "SYN-C-5002",
+      "member_key": "SYN-M-000101",
+      "source": "orchard",
+      "measure": "COL-E",
+      "claim_status": "denied",
+      "qualifying": true,
+      "service_date": "2026-12-20",
+      "event_time": "2026-12-24T19:00:00Z"
+    },
+    {
+      "claim_id": "SYN-C-5003",
+      "member_key": "SYN-M-000104",
+      "source": "orchard",
+      "measure": "COL-E",
+      "claim_status": "paid",
+      "qualifying": true,
+      "service_date": "2026-12-21",
+      "event_time": "2026-12-24T10:00:00Z"
+    },
+    {
+      "claim_id": "SYN-C-5003",
+      "member_key": "SYN-M-000104",
+      "source": "orchard",
+      "measure": "COL-E",
+      "claim_status": "reversed",
+      "qualifying": true,
+      "service_date": "2026-12-21",
+      "event_time": "2026-12-26T10:00:00Z"
+    },
+    {
+      "claim_id": "SYN-C-BAD-1",
+      "member_key": "SYN-M-000101",
+      "source": "orchard",
+      "measure": "BCS-E",
+      "claim_status": "unknown_status",
+      "event_time": "2026-12-25T10:00:00Z"
+    }
+  ]
+}

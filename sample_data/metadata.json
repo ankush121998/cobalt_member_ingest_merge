@@ -1,0 +1,22 @@
+{
+  "note": "SAMPLE synthetic field dictionary - replace with real Orchard metadata.json when available.",
+  "fields": {
+    "member_key": "Stable unique member identifier within a single source (e.g. SYN-M-000123).",
+    "source": "Upstream source name (e.g. orchard, orchard_ehr).",
+    "event_time": "ISO-8601 timestamp with explicit timezone offset indicating when the event occurred.",
+    "first_name": "Member first name.",
+    "last_name": "Member last name.",
+    "dob": "Date of birth (YYYY-MM-DD).",
+    "phone": "Contact phone number.",
+    "email": "Contact email address.",
+    "address": "Object with line1, city, state, postal_code.",
+    "preferred_language": "Preferred outreach language ISO code (default: en).",
+    "enrollment_status": "One of: active, inactive, deceased.",
+    "contact_prefs.do_not_contact": "Boolean. When true, outreach is strictly prohibited (sticky opt-out).",
+    "care_gaps": "Array of objects with measure (BCS-E or COL-E), status (open or closed), event_time.",
+    "claim_id": "Stable claim identifier within a source.",
+    "claim_status": "One of: paid, denied, reversed, voided, pending.",
+    "qualifying": "Boolean indicating whether the claim counts toward closing the quality measure.",
+    "service_date": "Clinical service date (YYYY-MM-DD)."
+  }
+}
