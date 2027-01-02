@@ -154,3 +154,42 @@ def test_real_dirty_phones_and_informational_claims_and_pending_status() -> None
     assert c.claim_status == "informational"
     assert c.qualifying is False
     assert c.measure_code == "AWV"
+
+
+def test_v2_member_parsing_partial_nulls_consent_and_errors() -> None:
+    rec = parse_member_record(
+        {
+            "member_id": "SYN-M-092125",
+            "schema_version": "2.0",
+            "source_updated_at": "2026-12-26T15:10:00Z",
+            "given_name": None,
+            "family_name": None,
+            "risk_tier": "HIGH",
+            "phone_e164": "+18165550142",
+            "status": "active",
+            "gaps": ["BCS-E", "COL-E"],
+            "last_contact": {"at": "2026-11-30T14:00:00-06:00", "outcome": "left_voicemail"},
+            "consent": {"outreach": "revoked", "updated_at": "2026-12-26T15:10:00Z"},
+        }
+    )
+    assert rec.schema_version == "2.0"
+    assert rec.member_key == "SYN-M-092125"
+    assert rec.first_name == "" and rec.last_name == ""
+    assert rec.risk_level == "High"
+    assert rec.phone == "8165550142"
+    assert rec.last_contact_outcome == "voicemail"
+    assert rec.preferred_language == ""  # omitted in v2 must NOT default to "en"
+    assert rec.do_not_contact is True
+    assert rec.pref_phone is False and rec.pref_sms is False
+    assert rec.consent_updated_at_utc is not None
+    assert [g.measure_code for g in rec.care_gaps] == ["BCS-E", "COL-E"]
+
+    with pytest.raises(AdapterValidationError) as exc_info:
+        parse_member_record(
+            {
+                "member_id": "SYN-BAD-V2",
+                "source_updated_at": "2026-12-26T15:10:00Z",
+                "consent": {"outreach": "maybe"},
+            }
+        )
+    assert exc_info.value.failing_field == "consent.outreach"

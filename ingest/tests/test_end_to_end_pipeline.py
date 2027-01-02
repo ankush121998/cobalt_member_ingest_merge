@@ -572,12 +572,13 @@ def test_real_attached_exports_ingest_idempotency_and_outcomes() -> None:
 
     r1 = run_ingest_pipeline(tenant_id="cobalt-springs", client=client, mode="file")
     assert r1["status"] == "completed"
-    assert r1["counts"]["members_seen"] == 112
-    assert r1["counts"]["members_raw_new"] == 112
+    # 112 v1 members + 6 v2 records (5 overlapping/duplicate + 1 new SYN-M-900417) = 118 seen
+    assert r1["counts"]["members_seen"] == 118
+    assert r1["counts"]["members_raw_new"] == 118
     assert r1["counts"]["claims_seen"] == 4
     assert r1["counts"]["claims_raw_new"] == 4
     assert r1["counts"]["dlq_count"] == 0
-    assert r1["counts"]["golden_members_created"] == 112  # NEVER merges 32 shared phone numbers!
+    assert r1["counts"]["golden_members_created"] == 113  # 112 v1 + 1 new v2 (Lenora Quillfeather)
     assert r1["counts"]["unknown_field_names"] == []
 
     # Second run is 100% idempotent
@@ -587,17 +588,20 @@ def test_real_attached_exports_ingest_idempotency_and_outcomes() -> None:
     assert r2["counts"]["golden_members_created"] == 0
     assert r2["counts"]["golden_members_updated"] == 0
 
-    # Verify exact data quality counts from the 7 attached files
+    # Verify exact data quality counts across combined v1 + v2 exports
     qs = GoldenMember.objects.filter(tenant_id="cobalt-springs")
-    assert qs.count() == 112
-    assert qs.filter(do_not_contact=True).count() == 7
+    assert qs.count() == 113
+    # 7 v1 opt-outs + 1 new v2 revoked consent (SYN-M-092125) = 8
+    assert qs.filter(do_not_contact=True).count() == 8
     assert qs.filter(enrollment_status="deceased").count() == 3
     assert qs.filter(enrollment_status="pending").count() == 4
-    assert qs.filter(phone_valid=False).count() == 5
+    # 5 v1 invalid phones + 1 new v2 empty phone_e164 (SYN-M-900417) = 6
+    assert qs.filter(phone_valid=False).count() == 6
 
-    # Eligible outreach count = 112 - 7 (dnc) - 3 (deceased) - 3 (pending not already dnc) = 99
     api = APIClient()
     api.credentials(HTTP_AUTHORIZATION="Bearer cobalt-agent")
+
+    # 99 v1 eligible - 1 newly revoked (SYN-M-092125) + 1 new v2 eligible (SYN-M-900417) = 99
     elig = api.post(
         "/v1/members/search",
         data={"outreach_eligible": True, "limit": 200},
@@ -605,6 +609,66 @@ def test_real_attached_exports_ingest_idempotency_and_outcomes() -> None:
     )
     assert elig.status_code == 200
     assert len(json.loads(elig.content)["results"]) == 99
+
+    # 1) Member in BOTH v1 & v2 (SYN-M-092125): null/omitted names preserved, v2 consent revoked suppresses!
+    ashby_link = MemberLink.objects.get(
+        tenant_id="cobalt-springs", source="orchard", member_key="SYN-M-092125"
+    )
+    ashby = json.loads(api.get(f"/v1/members/{ashby_link.golden_member_id}").content)
+    assert ashby["first_name"] == "Francisco"
+    assert ashby["last_name"] == "Ashby"
+    assert ashby["risk_level"] == "High"
+    assert ashby["phone"] == "8165550142"
+    assert ashby["do_not_contact"] is True
+    assert ashby["outreach_eligible"] is False
+    assert "do_not_contact" in ashby["suppression_reasons"]
+    assert ashby["last_contact_at_utc"] == "2026-11-30T20:00:00+00:00"
+    assert ashby["last_contact_outcome"] == "no_answer"
+
+    # 2) Stale v2 record (SYN-M-851460: 2026-12-18 < v1 2026-12-21): v1 wins on risk/phone/gap,
+    #    while v2 populates previously-null last_contact_at
+    iverson_link = MemberLink.objects.get(
+        tenant_id="cobalt-springs", source="orchard", member_key="SYN-M-851460"
+    )
+    iverson = json.loads(api.get(f"/v1/members/{iverson_link.golden_member_id}").content)
+    assert iverson["risk_level"] == "Very High"
+    assert iverson["phone"] == "7135550174"
+    assert {g["measure"]: g["status"] for g in iverson["care_gaps"]}["COL-E"] == "open"
+    assert iverson["last_contact_at_utc"] == "2026-12-01T10:00:00+00:00"
+    assert iverson["last_contact_outcome"] == "reached"
+
+    # 3) Deceased stays locked even with v2 consent.outreach=granted (SYN-M-659452)
+    meiling_link = MemberLink.objects.get(
+        tenant_id="cobalt-springs", source="orchard", member_key="SYN-M-659452"
+    )
+    meiling = json.loads(api.get(f"/v1/members/{meiling_link.golden_member_id}").content)
+    assert meiling["enrollment_status"] == "deceased"
+    assert meiling["outreach_eligible"] is False
+    assert "deceased" in meiling["suppression_reasons"]
+    assert meiling["last_contact_outcome"] == "reached"  # v2 null did NOT wipe v1
+
+    # 4) Newer v2 record with OLDER last_contact (SYN-M-338477): updates phone/risk, keeps newer v1 contact time
+    prewitt_link = MemberLink.objects.get(
+        tenant_id="cobalt-springs", source="orchard", member_key="SYN-M-338477"
+    )
+    prewitt = json.loads(api.get(f"/v1/members/{prewitt_link.golden_member_id}").content)
+    assert prewitt["risk_level"] == "Moderate"
+    assert prewitt["phone"] == "8165550177"
+    assert prewitt["last_contact_at_utc"] == "2026-12-26T06:00:00+00:00"
+    assert prewitt["last_contact_outcome"] == "voicemail"
+
+    # 5) Brand-new v2-only member (SYN-M-900417): empty phone_e164 flagged, preferred_language preserved
+    lenora_link = MemberLink.objects.get(
+        tenant_id="cobalt-springs", source="orchard", member_key="SYN-M-900417"
+    )
+    lenora = json.loads(api.get(f"/v1/members/{lenora_link.golden_member_id}").content)
+    assert lenora["first_name"] == "Lenora"
+    assert lenora["last_name"] == "Quillfeather"
+    assert lenora["phone"] == ""
+    assert lenora["phone_valid"] is False
+    assert "invalid_or_missing_phone" in lenora["data_quality_flags"]
+    assert lenora["preferred_language"] == "es"
+    assert lenora["outreach_eligible"] is True
 
     # Contradictory prefs member SYN-M-732821 (phone=true, sms=true, do_not_contact=true) MUST be suppressed
     elizabeth_link = MemberLink.objects.get(
