@@ -3,6 +3,8 @@ from __future__ import annotations
 import uuid
 
 from django.db import models
+from django.db.models import Q
+from django.db.models.functions import Lower
 
 from ingest.time_utils import utc_now
 
@@ -99,10 +101,6 @@ class RawRecord(models.Model):
                 fields=["tenant_id", "source", "member_key", "record_type"],
                 name="idx_raw_tenant_member",
             ),
-            models.Index(
-                fields=["tenant_id", "record_type", "event_time_utc"],
-                name="idx_raw_tenant_event_time",
-            ),
         ]
 
 
@@ -122,7 +120,11 @@ class DLQRecord(models.Model):
     class Meta:
         db_table = "dlq_records"
         indexes = [
-            models.Index(fields=["tenant_id", "resolved", "-created_at_utc"], name="idx_dlq_open"),
+            models.Index(
+                fields=["tenant_id", "-created_at_utc"],
+                name="idx_dlq_open",
+                condition=Q(resolved=False),
+            ),
         ]
 
 
@@ -179,11 +181,21 @@ class GoldenMember(models.Model):
                 fields=["tenant_id", "enrollment_status", "do_not_contact"],
                 name="idx_golden_suppressions",
             ),
-            models.Index(fields=["tenant_id", "match_key_exact"], name="idx_golden_match_key"),
-            models.Index(fields=["tenant_id", "phone"], name="idx_golden_phone_signal"),
             models.Index(
-                fields=["tenant_id", "postal_code", "address_line1"],
-                name="idx_golden_addr_signal",
+                fields=["tenant_id", "match_key_exact"],
+                name="idx_golden_match_key",
+                condition=~Q(match_key_exact=""),
+            ),
+            models.Index(
+                fields=["tenant_id", "phone"],
+                name="idx_golden_phone_signal",
+                condition=~Q(phone=""),
+            ),
+            models.Index(
+                "tenant_id",
+                Lower("last_name"),
+                name="idx_golden_last_name_lower",
+                condition=~Q(last_name=""),
             ),
         ]
 
@@ -195,7 +207,7 @@ class MemberLink(models.Model):
     source = models.CharField(max_length=64)
     member_key = models.CharField(max_length=128)
     golden_member = models.ForeignKey(
-        GoldenMember, on_delete=models.PROTECT, related_name="source_links"
+        GoldenMember, on_delete=models.PROTECT, related_name="source_links", db_index=False
     )
     match_rule = models.CharField(max_length=64)
     match_confidence = models.CharField(max_length=32)  # exact | new
@@ -230,6 +242,7 @@ class ReviewQueueItem(models.Model):
         null=True,
         blank=True,
         related_name="review_items",
+        db_index=False,
     )
     reason_code = models.CharField(max_length=64)
     signal_fields = models.JSONField(default=list)
@@ -239,7 +252,11 @@ class ReviewQueueItem(models.Model):
     class Meta:
         db_table = "review_queue"
         indexes = [
-            models.Index(fields=["tenant_id", "status", "-created_at_utc"], name="idx_review_open"),
+            models.Index(
+                fields=["tenant_id", "-created_at_utc"],
+                name="idx_review_open",
+                condition=Q(status="open"),
+            ),
         ]
 
 
@@ -255,7 +272,7 @@ class CareGapLedger(models.Model):
 
     tenant_id = models.CharField(max_length=64)
     golden_member = models.ForeignKey(
-        GoldenMember, on_delete=models.PROTECT, related_name="care_gap_events"
+        GoldenMember, on_delete=models.PROTECT, related_name="care_gap_events", db_index=False
     )
     measure_code = models.CharField(max_length=16)  # BCS-E | COL-E
     source = models.CharField(max_length=64)
@@ -297,7 +314,7 @@ class CareGap(models.Model):
 
     tenant_id = models.CharField(max_length=64)
     golden_member = models.ForeignKey(
-        GoldenMember, on_delete=models.PROTECT, related_name="care_gaps"
+        GoldenMember, on_delete=models.PROTECT, related_name="care_gaps", db_index=False
     )
     measure_code = models.CharField(max_length=16)  # BCS-E | COL-E
     status = models.CharField(max_length=16, default=STATUS_OPEN)
@@ -329,7 +346,7 @@ class ConsentEvent(models.Model):
 
     tenant_id = models.CharField(max_length=64)
     golden_member = models.ForeignKey(
-        GoldenMember, on_delete=models.PROTECT, related_name="consent_events"
+        GoldenMember, on_delete=models.PROTECT, related_name="consent_events", db_index=False
     )
     action = models.CharField(max_length=32)
     channel = models.CharField(max_length=64)
@@ -373,7 +390,7 @@ class OutreachOutcome(models.Model):
 
     tenant_id = models.CharField(max_length=64)
     golden_member = models.ForeignKey(
-        GoldenMember, on_delete=models.PROTECT, related_name="outreach_outcomes"
+        GoldenMember, on_delete=models.PROTECT, related_name="outreach_outcomes", db_index=False
     )
     measure_code = models.CharField(max_length=16, blank=True, default="")
     channel = models.CharField(max_length=32, default="phone")
