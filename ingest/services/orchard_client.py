@@ -188,26 +188,43 @@ class OrchardHTTPClient:
             if since_utc:
                 params["updated_since"] = since_utc
             payload = self._request_json("/v1/members", params=params)
-            records = payload.get("data") or payload.get("results") or payload.get("members") or []
+            records = (
+                payload.get("records")
+                or payload.get("data")
+                or payload.get("results")
+                or payload.get("members")
+                or []
+            )
             if not isinstance(records, list):
                 raise ValueError("Expected list of members in Orchard response.")
             if not records:
                 break
             snapshot_date = payload.get("snapshot_date")
+            schema_version = payload.get("schema_version")
             for item in records:
-                if (
-                    snapshot_date
-                    and isinstance(item, dict)
-                    and "snapshot_date" not in item
-                    and "event_time" not in item
-                ):
-                    yield {**item, "snapshot_date": snapshot_date}
-                else:
+                if not isinstance(item, dict):
                     yield item
+                    continue
+                enriched = dict(item)
+                if snapshot_date and "snapshot_date" not in enriched and "event_time" not in enriched and "source_updated_at" not in enriched:
+                    enriched["snapshot_date"] = snapshot_date
+                if schema_version and "schema_version" not in enriched:
+                    enriched["schema_version"] = schema_version
+                yield enriched
 
             total_pages = payload.get("total_pages")
+            total = payload.get("total")
+            page_size = payload.get("page_size")
             has_next = bool(payload.get("next_page") or payload.get("next") or payload.get("has_more"))
             if not has_next and isinstance(total_pages, int) and page < total_pages:
+                has_next = True
+            if (
+                not has_next
+                and isinstance(total, int)
+                and isinstance(page_size, int)
+                and page_size > 0
+                and page * page_size < total
+            ):
                 has_next = True
             if has_next:
                 page += 1
@@ -254,19 +271,32 @@ class OrchardFileClient:
             if isinstance(payload, list):
                 rows = payload
                 snapshot_date = None
+                schema_version = None
             else:
-                rows = payload.get("data") or payload.get("results") or payload.get(fallback_key) or []
+                rows = (
+                    payload.get("records")
+                    or payload.get("data")
+                    or payload.get("results")
+                    or payload.get(fallback_key)
+                    or []
+                )
                 snapshot_date = payload.get("snapshot_date")
+                schema_version = payload.get("schema_version")
             for item in rows:
+                if not isinstance(item, dict):
+                    yield item
+                    continue
+                enriched = dict(item)
                 if (
                     snapshot_date
-                    and isinstance(item, dict)
-                    and "snapshot_date" not in item
-                    and "event_time" not in item
+                    and "snapshot_date" not in enriched
+                    and "event_time" not in enriched
+                    and "source_updated_at" not in enriched
                 ):
-                    yield {**item, "snapshot_date": snapshot_date}
-                else:
-                    yield item
+                    enriched["snapshot_date"] = snapshot_date
+                if schema_version and "schema_version" not in enriched:
+                    enriched["schema_version"] = schema_version
+                yield enriched
 
     def fetch_metadata(self) -> Optional[Dict[str, Any]]:
         metadata_path = self._data_dir / "metadata.json"

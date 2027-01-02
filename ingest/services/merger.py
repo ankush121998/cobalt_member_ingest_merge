@@ -121,8 +121,10 @@ def merge_member_into_golden(golden: GoldenMember, record: CanonicalMemberRecord
                     "payload_hash": record.payload_hash,
                 }
 
-        # Keep phone_valid strictly in sync whenever a phone field was supplied.
-        raw_phone_present = isinstance(record.raw_payload, dict) and "phone" in record.raw_payload
+        # Keep phone_valid strictly in sync whenever a phone field was supplied (v1 `phone` or v2 `phone_e164`).
+        raw_phone_present = isinstance(record.raw_payload, dict) and (
+            "phone" in record.raw_payload or "phone_e164" in record.raw_payload
+        )
         desired_phone_valid = bool(locked.phone)
         if raw_phone_present and locked.phone_valid != desired_phone_valid:
             locked.phone_valid = desired_phone_valid
@@ -150,13 +152,15 @@ def merge_member_into_golden(golden: GoldenMember, record: CanonicalMemberRecord
                 }
 
         # Sticky opt-out rule: batch True always engages opt-out; batch False NEVER clears it.
+        # In v2, consent.outreach == "revoked" maps to do_not_contact=True with consent.updated_at.
         if record.do_not_contact and not locked.do_not_contact:
+            consent_ts = record.consent_updated_at_utc or record.event_time_utc
             locked.do_not_contact = True
-            locked.consent_updated_at_utc = record.event_time_utc
+            locked.consent_updated_at_utc = consent_ts
             provenance["do_not_contact"] = {
                 "source": record.source,
                 "source_record_id": record.member_key,
-                "event_time_utc": record.event_time_utc.isoformat(),
+                "event_time_utc": consent_ts.isoformat(),
                 "source_priority": incoming_priority,
                 "payload_hash": record.payload_hash,
             }

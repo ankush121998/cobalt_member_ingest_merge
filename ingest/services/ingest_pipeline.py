@@ -53,7 +53,11 @@ def _record_dlq(
 ) -> None:
     id_hint = ""
     if isinstance(raw_payload, dict):
-        raw_id = raw_payload.get("member_key") or raw_payload.get("claim_id")
+        raw_id = (
+            raw_payload.get("member_key")
+            or raw_payload.get("member_id")
+            or raw_payload.get("claim_id")
+        )
         if isinstance(raw_id, str) and raw_id.strip():
             id_hint = hash_identifier(raw_id.strip())
 

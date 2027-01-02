@@ -24,13 +24,30 @@ ALLOWED_CLAIM_STATUSES = frozenset(
     {"paid", "denied", "reversed", "voided", "pending", "informational"}
 )
 ALLOWED_OUTCOMES = frozenset({"reached", "voicemail", "no_answer", "wrong_number", "declined"})
+ALLOWED_CONSENT_OUTREACH = frozenset({"granted", "revoked"})
+
+# Normalize v2 uppercase risk_tier enum into canonical v1 risk_level labels so
+# downstream care-manager worklist APIs keep a single consistent shape.
+RISK_TIER_MAP: Dict[str, str] = {
+    "LOW": "Low",
+    "MEDIUM": "Moderate",
+    "HIGH": "High",
+    "VERY HIGH": "Very High",
+    "VERY_HIGH": "Very High",
+}
+
+OUTCOME_SYNONYM_MAP: Dict[str, str] = {
+    "left_voicemail": "voicemail",
+}
 
 KNOWN_MEMBER_KEYS = frozenset(
     {
+        # Common / v1 keys
         "member_key",
         "source",
         "event_time",
         "snapshot_date",
+        "schema_version",
         "first_name",
         "last_name",
         "sex",
@@ -48,10 +65,23 @@ KNOWN_MEMBER_KEYS = frozenset(
         "contact_prefs",
         "care_gaps",
         "open_gaps",
+        # v2 keys
+        "member_id",
+        "source_updated_at",
+        "given_name",
+        "family_name",
+        "risk_tier",
+        "phone_e164",
+        "status",
+        "gaps",
+        "last_contact",
+        "consent",
     }
 )
 KNOWN_ADDRESS_KEYS = frozenset({"line1", "city", "state", "postal_code"})
 KNOWN_CONTACT_PREFS_KEYS = frozenset({"phone", "sms", "do_not_contact"})
+KNOWN_LAST_CONTACT_KEYS = frozenset({"at", "outcome"})
+KNOWN_CONSENT_KEYS = frozenset({"outreach", "updated_at"})
 KNOWN_CARE_GAP_KEYS = frozenset({"measure", "status", "event_time"})
 
 KNOWN_CLAIM_KEYS = frozenset(
@@ -117,6 +147,8 @@ class CanonicalMemberRecord:
     do_not_contact: bool
     care_gaps: Tuple[CanonicalGapSignal, ...]
     match_key_exact: str
+    consent_updated_at_utc: Optional[datetime] = None
+    schema_version: str = "1.0"
     unknown_fields: Tuple[str, ...] = field(default_factory=tuple)
     raw_payload: Dict[str, Any] = field(default_factory=dict)
 
@@ -234,16 +266,30 @@ def _parse_timestamp_field(payload: Dict[str, Any], field_name: str) -> datetime
 
 
 def parse_member_record(payload: Any, default_source: str = "orchard") -> CanonicalMemberRecord:
+    """Parse either Orchard v1 (`member_key`, `data`) or v2 (`member_id`, `records`) payloads."""
     if not isinstance(payload, dict):
         raise AdapterValidationError("invalid_type", "_root", "Member record must be a JSON object.")
 
     unknown: List[str] = sorted(str(k) for k in payload.keys() if k not in KNOWN_MEMBER_KEYS)
 
-    member_key = _require_non_empty_str(payload, "member_key")
+    is_v2 = (
+        "member_id" in payload
+        or str(payload.get("schema_version") or "").startswith("2")
+        or "source_updated_at" in payload
+    )
+    schema_version = str(payload.get("schema_version") or ("2.0" if is_v2 else "1.0")).strip()
+
+    if payload.get("member_id") is not None:
+        member_key = _require_non_empty_str(payload, "member_id")
+    else:
+        member_key = _require_non_empty_str(payload, "member_key")
+
     source_raw = payload.get("source")
     source = source_raw.strip() if isinstance(source_raw, str) and source_raw.strip() else default_source
 
-    if payload.get("event_time") is not None:
+    if payload.get("source_updated_at") is not None:
+        event_time_utc = _parse_timestamp_field(payload, "source_updated_at")
+    elif payload.get("event_time") is not None:
         event_time_utc = _parse_timestamp_field(payload, "event_time")
     elif payload.get("snapshot_date"):
         snap_date = _parse_iso_date(payload.get("snapshot_date"), "snapshot_date")
@@ -251,11 +297,16 @@ def parse_member_record(payload: Any, default_source: str = "orchard") -> Canoni
         event_time_utc = datetime(snap_date.year, snap_date.month, snap_date.day, tzinfo=timezone.utc)
     else:
         raise AdapterValidationError(
-            "missing_required_field", "event_time", "event_time or snapshot_date is required."
+            "missing_required_field",
+            "source_updated_at" if is_v2 else "event_time",
+            "source_updated_at, event_time, or snapshot_date is required.",
         )
 
-    first_name = str(payload.get("first_name") or "").strip()
-    last_name = str(payload.get("last_name") or "").strip()
+    # Null / omitted names mean "unchanged" in v2 partial updates.
+    raw_first = payload.get("given_name") if "given_name" in payload else payload.get("first_name")
+    raw_last = payload.get("family_name") if "family_name" in payload else payload.get("last_name")
+    first_name = str(raw_first).strip() if isinstance(raw_first, str) else ""
+    last_name = str(raw_last).strip() if isinstance(raw_last, str) else ""
     sex = str(payload.get("sex") or "").strip().upper()
     dob = _parse_iso_date(payload.get("dob"), "dob")
 
@@ -267,21 +318,54 @@ def parse_member_record(payload: Any, default_source: str = "orchard") -> Canoni
     else:
         raise AdapterValidationError("invalid_type", "birth_year", "birth_year must be an integer.")
 
-    phone_raw = payload.get("phone")
+    phone_raw = payload.get("phone_e164") if "phone_e164" in payload else payload.get("phone")
     phone = normalize_phone(phone_raw)
     phone_valid = bool(phone)
     email = str(payload.get("email") or "").strip().lower()
-    preferred_language = str(payload.get("preferred_language") or "en").strip().lower() or "en"
+    # In v2 partial updates, omitted preferred_language must not silently overwrite "es"/"zh" with "en".
+    raw_lang = payload.get("preferred_language")
+    if isinstance(raw_lang, str) and raw_lang.strip():
+        preferred_language = raw_lang.strip().lower()
+    else:
+        preferred_language = "" if is_v2 else "en"
     care_manager = str(payload.get("care_manager") or "").strip()
-    risk_level = str(payload.get("risk_level") or "").strip()
 
-    last_contact_at_raw = payload.get("last_contact_at")
-    last_contact_at_utc = (
-        _parse_timestamp_field(payload, "last_contact_at")
-        if last_contact_at_raw is not None and last_contact_at_raw != ""
-        else None
-    )
-    last_contact_outcome = str(payload.get("last_contact_outcome") or "").strip().lower()
+    raw_risk = payload.get("risk_tier") if "risk_tier" in payload else payload.get("risk_level")
+    if isinstance(raw_risk, str) and raw_risk.strip():
+        risk_clean = raw_risk.strip()
+        risk_level = RISK_TIER_MAP.get(risk_clean.upper(), risk_clean)
+    else:
+        risk_level = ""
+
+    last_contact_at_utc: Optional[datetime] = None
+    last_contact_outcome = ""
+    if "last_contact" in payload:
+        lc_raw = payload.get("last_contact")
+        if lc_raw is not None:
+            if not isinstance(lc_raw, dict):
+                raise AdapterValidationError(
+                    "invalid_type", "last_contact", "last_contact must be an object or null."
+                )
+            for key in sorted(lc_raw.keys()):
+                if key not in KNOWN_LAST_CONTACT_KEYS:
+                    unknown.append(f"last_contact.{key}")
+            if lc_raw.get("at") is not None and lc_raw.get("at") != "":
+                last_contact_at_utc = _parse_timestamp_field(lc_raw, "at")
+            raw_outcome = lc_raw.get("outcome")
+            if isinstance(raw_outcome, str) and raw_outcome.strip():
+                norm_out = raw_outcome.strip().lower()
+                last_contact_outcome = OUTCOME_SYNONYM_MAP.get(norm_out, norm_out)
+    else:
+        last_contact_at_raw = payload.get("last_contact_at")
+        last_contact_at_utc = (
+            _parse_timestamp_field(payload, "last_contact_at")
+            if last_contact_at_raw is not None and last_contact_at_raw != ""
+            else None
+        )
+        raw_outcome = payload.get("last_contact_outcome")
+        if isinstance(raw_outcome, str) and raw_outcome.strip():
+            norm_out = raw_outcome.strip().lower()
+            last_contact_outcome = OUTCOME_SYNONYM_MAP.get(norm_out, norm_out)
 
     address = payload.get("address") or {}
     if not isinstance(address, dict):
@@ -295,7 +379,9 @@ def parse_member_record(payload: Any, default_source: str = "orchard") -> Canoni
     state = str(address.get("state") or "").strip().upper()
     postal_code = normalize_postal(address.get("postal_code"))
 
-    enrollment_status_raw = payload.get("enrollment_status")
+    enrollment_status_raw = (
+        payload.get("status") if "status" in payload else payload.get("enrollment_status")
+    )
     if enrollment_status_raw is None or (
         isinstance(enrollment_status_raw, str) and not enrollment_status_raw.strip()
     ):
@@ -303,59 +389,90 @@ def parse_member_record(payload: Any, default_source: str = "orchard") -> Canoni
     else:
         if not isinstance(enrollment_status_raw, str):
             raise AdapterValidationError(
-                "invalid_type", "enrollment_status", "enrollment_status must be a string."
+                "invalid_type",
+                "status" if "status" in payload else "enrollment_status",
+                "enrollment_status/status must be a string.",
             )
         enrollment_status = enrollment_status_raw.strip().lower()
         if enrollment_status not in ALLOWED_ENROLLMENT_STATUSES:
             raise AdapterValidationError(
-                "invalid_enum", "enrollment_status", "Unsupported enrollment_status."
+                "invalid_enum",
+                "status" if "status" in payload else "enrollment_status",
+                "Unsupported enrollment_status.",
             )
 
-    contact_prefs = payload.get("contact_prefs")
     pref_phone = True
     pref_sms = False
-    if contact_prefs is None:
-        do_not_contact = False
+    do_not_contact = False
+    consent_updated_at_utc: Optional[datetime] = None
+
+    if "consent" in payload and payload.get("consent") is not None:
+        consent_raw = payload["consent"]
+        if not isinstance(consent_raw, dict):
+            raise AdapterValidationError("invalid_type", "consent", "consent must be an object.")
+        for key in sorted(consent_raw.keys()):
+            if key not in KNOWN_CONSENT_KEYS:
+                unknown.append(f"consent.{key}")
+        outreach_raw = _require_non_empty_str(consent_raw, "outreach").lower()
+        if outreach_raw not in ALLOWED_CONSENT_OUTREACH:
+            raise AdapterValidationError(
+                "invalid_enum", "consent.outreach", "consent.outreach must be 'granted' or 'revoked'."
+            )
+        do_not_contact = outreach_raw == "revoked"
+        if consent_raw.get("updated_at") is not None:
+            consent_updated_at_utc = _parse_timestamp_field(consent_raw, "updated_at")
+        else:
+            consent_updated_at_utc = event_time_utc
+        if do_not_contact:
+            pref_phone = False
+            pref_sms = False
     else:
-        if not isinstance(contact_prefs, dict):
-            raise AdapterValidationError(
-                "invalid_type", "contact_prefs", "contact_prefs must be an object."
-            )
-        for key in sorted(contact_prefs.keys()):
-            if key not in KNOWN_CONTACT_PREFS_KEYS:
-                unknown.append(f"contact_prefs.{key}")
-        dnc_raw = contact_prefs.get("do_not_contact", False)
-        if not isinstance(dnc_raw, bool):
-            raise AdapterValidationError(
-                "invalid_type",
-                "contact_prefs.do_not_contact",
-                "contact_prefs.do_not_contact must be a boolean.",
-            )
-        do_not_contact = dnc_raw
+        contact_prefs = payload.get("contact_prefs")
+        if contact_prefs is not None:
+            if not isinstance(contact_prefs, dict):
+                raise AdapterValidationError(
+                    "invalid_type", "contact_prefs", "contact_prefs must be an object."
+                )
+            for key in sorted(contact_prefs.keys()):
+                if key not in KNOWN_CONTACT_PREFS_KEYS:
+                    unknown.append(f"contact_prefs.{key}")
+            dnc_raw = contact_prefs.get("do_not_contact", False)
+            if not isinstance(dnc_raw, bool):
+                raise AdapterValidationError(
+                    "invalid_type",
+                    "contact_prefs.do_not_contact",
+                    "contact_prefs.do_not_contact must be a boolean.",
+                )
+            do_not_contact = dnc_raw
 
-        pref_phone_raw = contact_prefs.get("phone", True)
-        if not isinstance(pref_phone_raw, bool):
-            raise AdapterValidationError(
-                "invalid_type", "contact_prefs.phone", "contact_prefs.phone must be a boolean."
-            )
-        pref_phone = pref_phone_raw
+            pref_phone_raw = contact_prefs.get("phone", True)
+            if not isinstance(pref_phone_raw, bool):
+                raise AdapterValidationError(
+                    "invalid_type", "contact_prefs.phone", "contact_prefs.phone must be a boolean."
+                )
+            pref_phone = pref_phone_raw
 
-        pref_sms_raw = contact_prefs.get("sms", False)
-        if not isinstance(pref_sms_raw, bool):
-            raise AdapterValidationError(
-                "invalid_type", "contact_prefs.sms", "contact_prefs.sms must be a boolean."
-            )
-        pref_sms = pref_sms_raw
+            pref_sms_raw = contact_prefs.get("sms", False)
+            if not isinstance(pref_sms_raw, bool):
+                raise AdapterValidationError(
+                    "invalid_type", "contact_prefs.sms", "contact_prefs.sms must be a boolean."
+                )
+            pref_sms = pref_sms_raw
 
-    # Support both real Orchard `open_gaps: ["COL-E", "BCS-E"]` and delta `care_gaps: [{...}]`.
+    # Support v1 `open_gaps`, v2 `gaps`, and event-level `care_gaps: [{...}]`.
     parsed_gaps: List[CanonicalGapSignal] = []
-    open_gaps_raw = payload.get("open_gaps")
+    gap_list_field = "gaps" if "gaps" in payload else "open_gaps"
+    open_gaps_raw = payload.get(gap_list_field)
     if open_gaps_raw is not None:
         if not isinstance(open_gaps_raw, list):
-            raise AdapterValidationError("invalid_type", "open_gaps", "open_gaps must be a list.")
+            raise AdapterValidationError(
+                "invalid_type", gap_list_field, f"{gap_list_field} must be a list."
+            )
         for item in open_gaps_raw:
             if not isinstance(item, str):
-                raise AdapterValidationError("invalid_type", "open_gaps", "open_gaps entries must be strings.")
+                raise AdapterValidationError(
+                    "invalid_type", gap_list_field, f"{gap_list_field} entries must be strings."
+                )
             measure_code = item.strip().upper()
             if measure_code in ALLOWED_MEASURES:
                 parsed_gaps.append(
@@ -427,6 +544,8 @@ def parse_member_record(payload: Any, default_source: str = "orchard") -> Canoni
         do_not_contact=do_not_contact,
         care_gaps=tuple(parsed_gaps),
         match_key_exact=build_exact_match_key(first_name, last_name, dob, birth_year),
+        consent_updated_at_utc=consent_updated_at_utc,
+        schema_version=schema_version,
         unknown_fields=tuple(sorted(set(unknown))),
         raw_payload=payload,
     )
