@@ -86,6 +86,8 @@ class OrchardHTTPClient:
         max_retries: int = 4,
         timeout_seconds: float = 15.0,
         metadata_cooldown_seconds: int = 900,
+        members_path: str = "/v1/members",
+        claims_path: str = "/v1/claims/recent",
         http_client: Optional[httpx.Client] = None,
         rate_limiter: Optional[TokenBucketRateLimiter] = None,
         clock: Callable[[], float] = time.monotonic,
@@ -94,6 +96,8 @@ class OrchardHTTPClient:
         self._base_url = base_url.rstrip("/")
         self._max_retries = max_retries
         self._metadata_cooldown = metadata_cooldown_seconds
+        self._members_path = members_path
+        self._claims_path = claims_path
         self._clock = clock
         self._sleeper = sleeper
         self._rate_limiter = rate_limiter or TokenBucketRateLimiter(
@@ -187,7 +191,7 @@ class OrchardHTTPClient:
             params: Dict[str, Any] = {"page": page}
             if since_utc:
                 params["updated_since"] = since_utc
-            payload = self._request_json("/v1/members", params=params)
+            payload = self._request_json(self._members_path, params=params)
             records = (
                 payload.get("records")
                 or payload.get("data")
@@ -235,11 +239,25 @@ class OrchardHTTPClient:
         params: Dict[str, Any] = {}
         if since_utc:
             params["since"] = since_utc
-        payload = self._request_json("/v1/claims/recent", params=params)
-        claims = payload.get("data") or payload.get("results") or payload.get("claims") or []
+        payload = self._request_json(self._claims_path, params=params)
+        claims = (
+            payload.get("records")
+            or payload.get("data")
+            or payload.get("results")
+            or payload.get("claims")
+            or []
+        )
         if not isinstance(claims, list):
             raise ValueError("Expected list of claims in Orchard response.")
-        return claims
+        schema_version = payload.get("schema_version")
+        if not schema_version:
+            return claims
+        return [
+            {**c, "schema_version": schema_version}
+            if isinstance(c, dict) and "schema_version" not in c
+            else c
+            for c in claims
+        ]
 
 
 def build_orchard_http_client() -> OrchardHTTPClient:

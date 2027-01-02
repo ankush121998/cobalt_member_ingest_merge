@@ -59,24 +59,37 @@ def _is_populated(value: Any) -> bool:
     return True
 
 
-def merge_member_into_golden(golden: GoldenMember, record: CanonicalMemberRecord) -> bool:
+def merge_member_into_golden(
+    golden: GoldenMember,
+    record: CanonicalMemberRecord,
+    *,
+    is_new: bool = False,
+) -> bool:
     """
     Merge a canonical member record into `golden` using per-field newest event time (UTC),
     never arrival time, with deterministic tie-break: (event_time_utc, source_priority, payload_hash).
 
     Safety overrides:
-    - `do_not_contact = True` is monotonically sticky: batch records with False NEVER clear it.
+    - `do_not_contact = True` is monotonically sticky: most restrictive value wins
+      regardless of timestamp; batch records with False / "granted" NEVER clear it.
+      Opt-out also clears `pref_phone` and `pref_sms`.
       (Only an explicit, audited re_opt_in via consent.py may clear do_not_contact.)
+    - Channel preferences (`pref_phone`/`pref_sms`) are preserved when a v2 record
+      carries `consent.outreach="granted"` without an explicit `contact_prefs` block.
     - `enrollment_status = "deceased"` is sticky: stale/batch records with active/inactive NEVER clear it.
 
     Returns True if any field on `golden` changed.
 
-    Always acquires a row-level lock (`select_for_update`) inside a transaction and
-    persists only modified columns via `update_fields` so concurrent real-time
+    Acquires a row-level lock (`select_for_update`) inside a transaction for existing rows
+    and persists only modified columns via `update_fields` so concurrent real-time
     consent opt-outs can never be overwritten by a stale in-memory batch snapshot.
     """
     with transaction.atomic():
-        locked = GoldenMember.objects.select_for_update().get(pk=golden.pk)
+        locked = (
+            golden
+            if is_new
+            else GoldenMember.objects.select_for_update().get(pk=golden.pk)
+        )
         provenance: Dict[str, Any] = dict(locked.field_provenance or {})
         incoming_key = _comparison_key(record.event_time_utc, record.source, record.payload_hash)
         incoming_priority = SOURCE_PRIORITY.get(record.source, DEFAULT_SOURCE_PRIORITY)
@@ -84,6 +97,13 @@ def merge_member_into_golden(golden: GoldenMember, record: CanonicalMemberRecord
         updated_fields: List[str] = []
 
         for field_name in MERGEABLE_FIELDS:
+            # Preserve existing channel preferences when omitted (e.g. v2 consent="granted").
+            if field_name in ("pref_phone", "pref_sms") and not record.channel_prefs_present:
+                continue
+            # Never re-enable channel preferences on a member who is already opted out.
+            if field_name in ("pref_phone", "pref_sms") and (locked.do_not_contact or record.do_not_contact):
+                continue
+
             incoming_val = getattr(record, field_name)
             if not _is_populated(incoming_val):
                 continue
@@ -140,7 +160,8 @@ def merge_member_into_golden(golden: GoldenMember, record: CanonicalMemberRecord
                 locked.last_contact_at_utc = record.last_contact_at_utc
                 updated_fields.append("last_contact_at_utc")
                 changed = True
-                if record.last_contact_outcome and locked.last_contact_outcome != record.last_contact_outcome:
+                # Keep outcome strictly paired with the winning timestamp (never leak an old outcome).
+                if locked.last_contact_outcome != record.last_contact_outcome:
                     locked.last_contact_outcome = record.last_contact_outcome
                     updated_fields.append("last_contact_outcome")
                 provenance["last_contact_at_utc"] = {
@@ -150,22 +171,42 @@ def merge_member_into_golden(golden: GoldenMember, record: CanonicalMemberRecord
                     "source_priority": incoming_priority,
                     "payload_hash": record.payload_hash,
                 }
+            elif (
+                record.last_contact_at_utc == locked.last_contact_at_utc
+                and not locked.last_contact_outcome
+                and record.last_contact_outcome
+            ):
+                locked.last_contact_outcome = record.last_contact_outcome
+                updated_fields.append("last_contact_outcome")
+                changed = True
 
-        # Sticky opt-out rule: batch True always engages opt-out; batch False NEVER clears it.
-        # In v2, consent.outreach == "revoked" maps to do_not_contact=True with consent.updated_at.
-        if record.do_not_contact and not locked.do_not_contact:
+        # Sticky opt-out rule: most restrictive value wins regardless of timestamp.
+        # Both v1 do_not_contact=True and v2 consent.outreach="revoked" lock opt-out and clear channel prefs.
+        if record.do_not_contact:
             consent_ts = record.consent_updated_at_utc or record.event_time_utc
-            locked.do_not_contact = True
-            locked.consent_updated_at_utc = consent_ts
-            provenance["do_not_contact"] = {
-                "source": record.source,
-                "source_record_id": record.member_key,
-                "event_time_utc": consent_ts.isoformat(),
-                "source_priority": incoming_priority,
-                "payload_hash": record.payload_hash,
-            }
-            updated_fields.extend(["do_not_contact", "consent_updated_at_utc"])
-            changed = True
+            if not locked.do_not_contact:
+                locked.do_not_contact = True
+                updated_fields.append("do_not_contact")
+                changed = True
+            if locked.pref_phone:
+                locked.pref_phone = False
+                updated_fields.append("pref_phone")
+                changed = True
+            if locked.pref_sms:
+                locked.pref_sms = False
+                updated_fields.append("pref_sms")
+                changed = True
+            if locked.consent_updated_at_utc is None or consent_ts > locked.consent_updated_at_utc:
+                locked.consent_updated_at_utc = consent_ts
+                updated_fields.append("consent_updated_at_utc")
+                provenance["do_not_contact"] = {
+                    "source": record.source,
+                    "source_record_id": record.member_key,
+                    "event_time_utc": consent_ts.isoformat(),
+                    "source_priority": incoming_priority,
+                    "payload_hash": record.payload_hash,
+                }
+                changed = True
 
         recomputed_key = build_exact_match_key(
             locked.first_name,

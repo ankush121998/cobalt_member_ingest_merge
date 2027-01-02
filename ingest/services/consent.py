@@ -74,9 +74,19 @@ def apply_consent_event(
             )
 
         new_dnc = action == ConsentEvent.ACTION_OPT_OUT
+        update_fields = ["do_not_contact", "field_provenance", "updated_at_utc"]
         member.do_not_contact = new_dnc
+        if new_dnc:
+            # Opt-out clears both channel preferences to match v2 consent.outreach="revoked".
+            if member.pref_phone:
+                member.pref_phone = False
+                update_fields.append("pref_phone")
+            if member.pref_sms:
+                member.pref_sms = False
+                update_fields.append("pref_sms")
         if member.consent_updated_at_utc is None or effective_time >= member.consent_updated_at_utc:
             member.consent_updated_at_utc = effective_time
+            update_fields.append("consent_updated_at_utc")
 
         provenance: Dict[str, object] = dict(member.field_provenance or {})
         provenance["do_not_contact"] = {
@@ -88,7 +98,7 @@ def apply_consent_event(
         }
         member.field_provenance = provenance
         member.updated_at_utc = utc_now()
-        member.save()
+        member.save(update_fields=update_fields)
 
         ConsentEvent.objects.create(
             tenant_id=tenant_id,

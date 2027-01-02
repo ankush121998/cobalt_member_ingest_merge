@@ -148,6 +148,7 @@ class CanonicalMemberRecord:
     care_gaps: Tuple[CanonicalGapSignal, ...]
     match_key_exact: str
     consent_updated_at_utc: Optional[datetime] = None
+    channel_prefs_present: bool = True
     schema_version: str = "1.0"
     unknown_fields: Tuple[str, ...] = field(default_factory=tuple)
     raw_payload: Dict[str, Any] = field(default_factory=dict)
@@ -354,6 +355,10 @@ def parse_member_record(payload: Any, default_source: str = "orchard") -> Canoni
             raw_outcome = lc_raw.get("outcome")
             if isinstance(raw_outcome, str) and raw_outcome.strip():
                 norm_out = raw_outcome.strip().lower()
+                if len(norm_out) > 64:
+                    raise AdapterValidationError(
+                        "invalid_length", "last_contact.outcome", "last_contact.outcome exceeds 64 chars."
+                    )
                 last_contact_outcome = OUTCOME_SYNONYM_MAP.get(norm_out, norm_out)
     else:
         last_contact_at_raw = payload.get("last_contact_at")
@@ -365,6 +370,10 @@ def parse_member_record(payload: Any, default_source: str = "orchard") -> Canoni
         raw_outcome = payload.get("last_contact_outcome")
         if isinstance(raw_outcome, str) and raw_outcome.strip():
             norm_out = raw_outcome.strip().lower()
+            if len(norm_out) > 64:
+                raise AdapterValidationError(
+                    "invalid_length", "last_contact_outcome", "last_contact_outcome exceeds 64 chars."
+                )
             last_contact_outcome = OUTCOME_SYNONYM_MAP.get(norm_out, norm_out)
 
     address = payload.get("address") or {}
@@ -404,6 +413,7 @@ def parse_member_record(payload: Any, default_source: str = "orchard") -> Canoni
     pref_phone = True
     pref_sms = False
     do_not_contact = False
+    channel_prefs_present = False
     consent_updated_at_utc: Optional[datetime] = None
 
     if "consent" in payload and payload.get("consent") is not None:
@@ -426,6 +436,9 @@ def parse_member_record(payload: Any, default_source: str = "orchard") -> Canoni
         if do_not_contact:
             pref_phone = False
             pref_sms = False
+            channel_prefs_present = True
+        # When outreach == "granted" without contact_prefs, leave channel_prefs_present=False
+        # so existing channel preferences (e.g. v1 pref_sms=True) are preserved on merge.
     else:
         contact_prefs = payload.get("contact_prefs")
         if contact_prefs is not None:
@@ -458,6 +471,11 @@ def parse_member_record(payload: Any, default_source: str = "orchard") -> Canoni
                     "invalid_type", "contact_prefs.sms", "contact_prefs.sms must be a boolean."
                 )
             pref_sms = pref_sms_raw
+            channel_prefs_present = True
+            if do_not_contact:
+                # Most restrictive value wins even if v1 contact_prefs also has phone/sms=True.
+                pref_phone = False
+                pref_sms = False
 
     # Support v1 `open_gaps`, v2 `gaps`, and event-level `care_gaps: [{...}]`.
     parsed_gaps: List[CanonicalGapSignal] = []
@@ -545,6 +563,7 @@ def parse_member_record(payload: Any, default_source: str = "orchard") -> Canoni
         care_gaps=tuple(parsed_gaps),
         match_key_exact=build_exact_match_key(first_name, last_name, dob, birth_year),
         consent_updated_at_utc=consent_updated_at_utc,
+        channel_prefs_present=channel_prefs_present,
         schema_version=schema_version,
         unknown_fields=tuple(sorted(set(unknown))),
         raw_payload=payload,
