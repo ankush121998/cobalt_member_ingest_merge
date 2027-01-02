@@ -4,7 +4,8 @@ from datetime import date
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from django.db.models import Count
+from django.db.models import Count, Exists, OuterRef, Prefetch, Q
+from django.db.models.functions import Lower
 
 from ingest.adapters.orchard_adapter import normalize_phone
 from ingest.models import (
@@ -112,16 +113,18 @@ def get_member_for_agent(
     """
     member = (
         GoldenMember.objects.filter(tenant_id=tenant_id, golden_id=golden_id)
-        .prefetch_related("care_gaps")
+        .prefetch_related(
+            Prefetch(
+                "care_gaps",
+                queryset=CareGap.objects.filter(tenant_id=tenant_id).order_by("measure_code"),
+            )
+        )
         .first()
     )
     if member is None:
         return None
 
-    gaps = sorted(
-        [g for g in member.care_gaps.all() if g.tenant_id == tenant_id],
-        key=lambda g: g.measure_code,
-    )
+    gaps = list(member.care_gaps.all())
     AuditLog.objects.create(
         tenant_id=tenant_id,
         actor=actor,
@@ -172,18 +175,21 @@ def list_eligible_outreach(
         qs = qs.filter(golden_member_id__gt=cursor)
 
     # Fetch limit + 1 to know if a next page exists without an expensive COUNT(*).
-    gap_rows = list(qs.prefetch_related("golden_member__care_gaps")[: clamped_limit + 1])
+    gap_rows = list(
+        qs.prefetch_related(
+            Prefetch(
+                "golden_member__care_gaps",
+                queryset=CareGap.objects.filter(tenant_id=tenant_id).order_by("measure_code"),
+            )
+        )[: clamped_limit + 1]
+    )
     has_more = len(gap_rows) > clamped_limit
     page_gaps = gap_rows[:clamped_limit]
 
     results = []
     for gap_row in page_gaps:
         member = gap_row.golden_member
-        gaps = sorted(
-            [g for g in member.care_gaps.all() if g.tenant_id == tenant_id],
-            key=lambda g: g.measure_code,
-        )
-        results.append(_serialize_member_dict(member, gaps))
+        results.append(_serialize_member_dict(member, list(member.care_gaps.all())))
 
     next_cursor = str(page_gaps[-1].golden_member_id) if has_more and page_gaps else None
     AuditLog.objects.create(
@@ -216,11 +222,18 @@ def search_members_for_agent(
 
     first_name = str(filters.get("first_name") or "").strip()
     if first_name:
-        qs = qs.filter(first_name__iexact=first_name)
+        qs = qs.alias(_first_name_lower=Lower("first_name")).filter(
+            _first_name_lower=first_name.lower()
+        )
 
     last_name = str(filters.get("last_name") or "").strip()
     if last_name:
-        qs = qs.filter(last_name__iexact=last_name)
+        # Exclude '' explicitly so Postgres proves the partial index predicate on idx_golden_last_name_lower.
+        qs = (
+            qs.exclude(last_name="")
+            .alias(_last_name_lower=Lower("last_name"))
+            .filter(_last_name_lower=last_name.lower())
+        )
 
     dob_val = filters.get("dob")
     if isinstance(dob_val, date):
@@ -234,50 +247,61 @@ def search_members_for_agent(
 
     email_raw = filters.get("email")
     if isinstance(email_raw, str) and email_raw.strip():
-        qs = qs.filter(email__iexact=email_raw.strip())
+        qs = qs.alias(_email_lower=Lower("email")).filter(_email_lower=email_raw.strip().lower())
 
     enrollment_status = str(filters.get("enrollment_status") or "").strip().lower()
     if enrollment_status:
         qs = qs.filter(enrollment_status=enrollment_status)
 
     measure = str(filters.get("measure") or "").strip().upper()
+    outreach_eligible = filters.get("outreach_eligible")
     if measure:
+        # Use EXISTS instead of JOIN + DISTINCT to avoid sorting wide GoldenMember/JSON rows.
         qs = qs.filter(
-            care_gaps__tenant_id=tenant_id,
-            care_gaps__measure_code=measure,
-            care_gaps__status=CareGap.STATUS_OPEN,
+            Exists(
+                CareGap.objects.filter(
+                    tenant_id=tenant_id,
+                    golden_member_id=OuterRef("pk"),
+                    measure_code=measure,
+                    status=CareGap.STATUS_OPEN,
+                )
+            )
         )
 
-    outreach_eligible = filters.get("outreach_eligible")
     if outreach_eligible is True:
-        qs = qs.filter(
-            do_not_contact=False,
-            care_gaps__tenant_id=tenant_id,
-            care_gaps__status=CareGap.STATUS_OPEN,
-        ).exclude(
+        qs = qs.filter(do_not_contact=False).exclude(
             enrollment_status__in=[
                 GoldenMember.ENROLLMENT_DECEASED,
                 GoldenMember.ENROLLMENT_PENDING,
             ]
         )
+        if not measure:
+            qs = qs.filter(
+                Exists(
+                    CareGap.objects.filter(
+                        tenant_id=tenant_id,
+                        golden_member_id=OuterRef("pk"),
+                        status=CareGap.STATUS_OPEN,
+                    )
+                )
+            )
 
     qs = qs.order_by("golden_id")
-    if measure or outreach_eligible is True:
-        qs = qs.distinct()
     if cursor is not None:
         qs = qs.filter(golden_id__gt=cursor)
 
-    rows = list(qs.prefetch_related("care_gaps")[: clamped_limit + 1])
+    rows = list(
+        qs.prefetch_related(
+            Prefetch(
+                "care_gaps",
+                queryset=CareGap.objects.filter(tenant_id=tenant_id).order_by("measure_code"),
+            )
+        )[: clamped_limit + 1]
+    )
     has_more = len(rows) > clamped_limit
     page_rows = rows[:clamped_limit]
 
-    results = []
-    for member in page_rows:
-        gaps = sorted(
-            [g for g in member.care_gaps.all() if g.tenant_id == tenant_id],
-            key=lambda g: g.measure_code,
-        )
-        results.append(_serialize_member_dict(member, gaps))
+    results = [_serialize_member_dict(member, list(member.care_gaps.all())) for member in page_rows]
 
     next_cursor = str(page_rows[-1].golden_id) if has_more and page_rows else None
     AuditLog.objects.create(
@@ -327,26 +351,32 @@ def get_admin_status(*, tenant_id: str) -> Dict[str, Any]:
         .annotate(total=Count("id"))
     )
 
+    member_counts = GoldenMember.objects.filter(tenant_id=tenant_id).aggregate(
+        golden_members=Count("golden_id"),
+        suppressed_do_not_contact=Count("golden_id", filter=Q(do_not_contact=True)),
+        suppressed_deceased=Count(
+            "golden_id", filter=Q(enrollment_status=GoldenMember.ENROLLMENT_DECEASED)
+        ),
+        suppressed_pending=Count(
+            "golden_id", filter=Q(enrollment_status=GoldenMember.ENROLLMENT_PENDING)
+        ),
+        invalid_or_missing_phone=Count("golden_id", filter=Q(phone_valid=False)),
+    )
+    raw_counts = RawRecord.objects.filter(tenant_id=tenant_id).aggregate(
+        raw_records=Count("id"),
+        informational_claims=Count("id", filter=Q(record_type=RawRecord.RECORD_TYPE_CLAIM)),
+    )
+
     return {
         "tenant_id": tenant_id,
         "counts": {
-            "raw_records": RawRecord.objects.filter(tenant_id=tenant_id).count(),
-            "golden_members": GoldenMember.objects.filter(tenant_id=tenant_id).count(),
-            "suppressed_do_not_contact": GoldenMember.objects.filter(
-                tenant_id=tenant_id, do_not_contact=True
-            ).count(),
-            "suppressed_deceased": GoldenMember.objects.filter(
-                tenant_id=tenant_id, enrollment_status=GoldenMember.ENROLLMENT_DECEASED
-            ).count(),
-            "suppressed_pending": GoldenMember.objects.filter(
-                tenant_id=tenant_id, enrollment_status=GoldenMember.ENROLLMENT_PENDING
-            ).count(),
-            "invalid_or_missing_phone": GoldenMember.objects.filter(
-                tenant_id=tenant_id, phone_valid=False
-            ).count(),
-            "informational_claims": RawRecord.objects.filter(
-                tenant_id=tenant_id, record_type=RawRecord.RECORD_TYPE_CLAIM
-            ).count(),
+            "raw_records": raw_counts["raw_records"],
+            "golden_members": member_counts["golden_members"],
+            "suppressed_do_not_contact": member_counts["suppressed_do_not_contact"],
+            "suppressed_deceased": member_counts["suppressed_deceased"],
+            "suppressed_pending": member_counts["suppressed_pending"],
+            "invalid_or_missing_phone": member_counts["invalid_or_missing_phone"],
+            "informational_claims": raw_counts["informational_claims"],
             "member_links_by_rule": merge_rules,
             "care_gaps": gap_summary,
             "open_dlq": DLQRecord.objects.filter(tenant_id=tenant_id, resolved=False).count(),

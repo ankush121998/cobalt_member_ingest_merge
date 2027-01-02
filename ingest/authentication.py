@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hmac
+import threading
+import time
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 from django.conf import settings
 from rest_framework import exceptions, permissions
@@ -10,6 +12,28 @@ from rest_framework.authentication import BaseAuthentication
 from rest_framework.request import Request
 
 from ingest.models import Tenant
+
+_TENANT_CACHE_TTL_SECONDS = 30.0
+_tenant_inactive_cache: Dict[str, Tuple[bool, float]] = {}
+_tenant_cache_lock = threading.Lock()
+
+
+def clear_tenant_active_cache() -> None:
+    """Clear the in-process tenant active status cache (used by tests/admin toggles)."""
+    with _tenant_cache_lock:
+        _tenant_inactive_cache.clear()
+
+
+def _is_tenant_inactive(tenant_id: str) -> bool:
+    now = time.monotonic()
+    with _tenant_cache_lock:
+        cached = _tenant_inactive_cache.get(tenant_id)
+        if cached is not None and cached[1] > now:
+            return cached[0]
+    inactive = Tenant.objects.filter(tenant_id=tenant_id, is_active=False).exists()
+    with _tenant_cache_lock:
+        _tenant_inactive_cache[tenant_id] = (inactive, now + _TENANT_CACHE_TTL_SECONDS)
+    return inactive
 
 
 @dataclass(frozen=True)
@@ -55,7 +79,7 @@ class TenantTokenAuthentication(BaseAuthentication):
         if not tenant_id:
             raise exceptions.AuthenticationFailed("Token is missing tenant binding.")
 
-        if Tenant.objects.filter(tenant_id=tenant_id, is_active=False).exists():
+        if _is_tenant_inactive(tenant_id):
             raise exceptions.AuthenticationFailed("Tenant is inactive.")
 
         return TenantPrincipal(tenant_id=tenant_id, actor=actor, role=role), "bearer"

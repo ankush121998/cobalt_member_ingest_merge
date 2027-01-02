@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
+from django.db.models import Exists, OuterRef
 
 from ingest.adapters.orchard_adapter import (
     AdapterValidationError,
@@ -145,12 +146,16 @@ def _sync_metadata_snapshot(
         .first()
     )
     drifted = latest is not None and latest.schema_hash != schema_hash
-    MetadataSnapshot.objects.get_or_create(
+    snap, created = MetadataSnapshot.objects.get_or_create(
         tenant_id=tenant_id,
         source=source,
         schema_hash=schema_hash,
         defaults={"payload": payload},
     )
+    if not created and drifted:
+        # Refresh fetched_at_utc on schema revert (e.g. A -> B -> A) so latest stays accurate.
+        snap.fetched_at_utc = utc_now()
+        snap.save(update_fields=["fetched_at_utc"])
     if drifted:
         log_safe(
             logger,
@@ -387,7 +392,7 @@ def run_ingest_pipeline(
                     newly_linked_keys.append((member_rec.source, member_rec.member_key, golden))
                 if queued:
                     counts["review_queued"] += 1
-                changed = merge_member_into_golden(golden, member_rec)
+                changed = merge_member_into_golden(golden, member_rec, is_new=is_new)
                 if changed and not is_new:
                     counts["golden_members_updated"] += 1
                 for gap_signal in member_rec.care_gaps:
@@ -457,19 +462,22 @@ def run_ingest_pipeline(
             record_claim_gap_event(tenant_id, link.golden_member, claim_rec, recompute=False)
             gaps_to_recompute[(link.golden_member.pk, claim_rec.measure_code)] = link.golden_member
 
-        # Crash-recovery: ensure any (golden_member, measure_code) present in CareGapLedger
-        # but missing from materialized CareGap (e.g. after a killed worker) is recomputed.
-        ledger_pairs = set(
-            CareGapLedger.objects.filter(tenant_id=tenant_id).values_list(
-                "golden_member_id", "measure_code"
+        # Crash-recovery: find any (golden_member_id, measure_code) present in CareGapLedger
+        # but missing from materialized CareGap via SQL NOT EXISTS (never loads full tables into RAM).
+        missing_pairs = list(
+            CareGapLedger.objects.filter(tenant_id=tenant_id)
+            .exclude(
+                Exists(
+                    CareGap.objects.filter(
+                        tenant_id=tenant_id,
+                        golden_member_id=OuterRef("golden_member_id"),
+                        measure_code=OuterRef("measure_code"),
+                    )
+                )
             )
+            .values_list("golden_member_id", "measure_code")
+            .distinct()
         )
-        materialized_pairs = set(
-            CareGap.objects.filter(tenant_id=tenant_id).values_list(
-                "golden_member_id", "measure_code"
-            )
-        )
-        missing_pairs = ledger_pairs - materialized_pairs
         if missing_pairs:
             missing_goldens = {
                 g.pk: g
