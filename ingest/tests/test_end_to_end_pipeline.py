@@ -498,10 +498,14 @@ def test_circuit_breaker_skips_metadata_refresh() -> None:
 @pytest.mark.django_db
 @override_settings(TENANT_API_KEYS=TEST_KEYS)
 def test_inactive_tenant_is_rejected() -> None:
+    from ingest.authentication import clear_tenant_active_cache
+
+    clear_tenant_active_cache()
     Tenant.objects.create(tenant_id="cobalt-springs", name="Cobalt", is_active=False)
     api = APIClient()
     api.credentials(HTTP_AUTHORIZATION="Bearer cobalt-agent")
     assert api.get("/v1/outreach/eligible?measure=BCS-E").status_code == 401
+    clear_tenant_active_cache()
 
 
 @pytest.mark.django_db
@@ -671,6 +675,7 @@ def test_real_attached_exports_ingest_idempotency_and_outcomes() -> None:
     assert lenora["outreach_eligible"] is True
 
     # Contradictory prefs member SYN-M-732821 (phone=true, sms=true, do_not_contact=true) MUST be suppressed
+    # and have both channel preferences cleared (most restrictive wins).
     elizabeth_link = MemberLink.objects.get(
         tenant_id="cobalt-springs", source="orchard", member_key="SYN-M-732821"
     )
@@ -679,6 +684,11 @@ def test_real_attached_exports_ingest_idempotency_and_outcomes() -> None:
     )
     assert elizabeth_resp["outreach_eligible"] is False
     assert "do_not_contact" in elizabeth_resp["suppression_reasons"]
+    assert elizabeth_resp["contact_prefs"] == {
+        "phone": False,
+        "sms": False,
+        "do_not_contact": True,
+    }
 
     # Informational claims (AWV/FLU) must NOT close BCS-E or COL-E gaps
     ophelia_link = MemberLink.objects.get(
@@ -702,3 +712,129 @@ def test_real_attached_exports_ingest_idempotency_and_outcomes() -> None:
     updated_ophelia = json.loads(api.get(f"/v1/members/{ophelia_link.golden_member_id}").content)
     assert updated_ophelia["last_contact_outcome"] == "reached"
     assert updated_ophelia["last_contact_at_utc"] == "2026-12-28T19:00:00+00:00"
+
+
+@pytest.mark.django_db
+@override_settings(TENANT_API_KEYS=TEST_KEYS)
+def test_v2_consent_most_restrictive_wins_and_preserves_channel_prefs() -> None:
+    # Member 1: v1 has sms=True, phone=True, dnc=False. Newer v2 consent="granted" MUST preserve sms=True.
+    v1_sms = {
+        "member_key": "SYN-CONS-1",
+        "source": "orchard",
+        "event_time": "2026-12-20T10:00:00Z",
+        "first_name": "Nora",
+        "last_name": "Lee",
+        "dob": "1970-01-01",
+        "contact_prefs": {"phone": True, "sms": True, "do_not_contact": False},
+    }
+    v2_granted_newer = {
+        "member_id": "SYN-CONS-1",
+        "schema_version": "2.0",
+        "source_updated_at": "2026-12-26T10:00:00Z",
+        "risk_tier": "HIGH",
+        "consent": {"outreach": "granted", "updated_at": "2026-12-26T10:00:00Z"},
+        "last_contact": {"at": "2026-12-25T10:00:00Z", "outcome": "no_answer"},
+    }
+    # Newer last_contact timestamp with missing outcome MUST clear stale "no_answer".
+    v2_newer_contact_no_outcome = {
+        "member_id": "SYN-CONS-1",
+        "schema_version": "2.0",
+        "source_updated_at": "2026-12-27T10:00:00Z",
+        "last_contact": {"at": "2026-12-27T09:00:00Z", "outcome": None},
+    }
+    # Same last_contact timestamp backfills missing outcome.
+    v2_same_contact_with_outcome = {
+        "member_id": "SYN-CONS-1",
+        "schema_version": "2.0",
+        "source_updated_at": "2026-12-27T11:00:00Z",
+        "last_contact": {"at": "2026-12-27T09:00:00Z", "outcome": "reached"},
+    }
+    # Member 2: newer v1 dnc=False, OLDER v2 consent="revoked" -> most restrictive wins regardless of timestamp!
+    v1_newer_open = {
+        "member_key": "SYN-CONS-2",
+        "source": "orchard",
+        "event_time": "2026-12-28T10:00:00Z",
+        "first_name": "Omar",
+        "last_name": "Patel",
+        "dob": "1968-02-02",
+        "contact_prefs": {"phone": True, "sms": True, "do_not_contact": False},
+    }
+    v2_older_revoked = {
+        "member_id": "SYN-CONS-2",
+        "schema_version": "2.0",
+        "source_updated_at": "2026-12-10T10:00:00Z",
+        "consent": {"outreach": "revoked", "updated_at": "2026-12-10T10:00:00Z"},
+    }
+    # Newer v2 granted still MUST NOT undo revoked.
+    v2_newest_granted = {
+        "member_id": "SYN-CONS-2",
+        "schema_version": "2.0",
+        "source_updated_at": "2026-12-30T10:00:00Z",
+        "consent": {"outreach": "granted", "updated_at": "2026-12-30T10:00:00Z"},
+    }
+
+    run_ingest_pipeline(
+        tenant_id="cobalt-springs",
+        client=InMemoryOrchardClient(
+            members=[
+                v1_sms,
+                v2_granted_newer,
+                v2_newer_contact_no_outcome,
+                v2_same_contact_with_outcome,
+                v1_newer_open,
+                v2_older_revoked,
+                v2_newest_granted,
+            ]
+        ),
+    )
+    nora = GoldenMember.objects.get(tenant_id="cobalt-springs", first_name="Nora")
+    assert nora.do_not_contact is False
+    assert nora.pref_phone is True
+    assert nora.pref_sms is True  # preserved under v2 consent="granted"
+    assert nora.last_contact_outcome == "reached"
+
+    omar = GoldenMember.objects.get(tenant_id="cobalt-springs", first_name="Omar")
+    assert omar.do_not_contact is True
+    assert omar.pref_phone is False
+    assert omar.pref_sms is False
+
+    # Real-time opt-out on Nora MUST also clear pref_phone and pref_sms.
+    apply_consent_event(
+        tenant_id="cobalt-springs",
+        golden_id=nora.golden_id,
+        action="opt_out",
+        channel="phone",
+        actor="agent-1",
+        reason="requested stop",
+        correlation_id="opt-out-prefs",
+    )
+    nora.refresh_from_db()
+    assert nora.do_not_contact is True
+    assert nora.pref_phone is False
+    assert nora.pref_sms is False
+
+
+@pytest.mark.django_db
+def test_last_contact_outcome_cleared_when_newer_timestamp_has_empty_outcome() -> None:
+    first = parse_member_record(
+        {
+            "member_key": "SYN-LC-1",
+            "event_time": "2026-12-20T10:00:00Z",
+            "last_contact_at": "2026-12-19T10:00:00Z",
+            "last_contact_outcome": "wrong_number",
+        }
+    )
+    second = parse_member_record(
+        {
+            "member_id": "SYN-LC-1",
+            "source_updated_at": "2026-12-22T10:00:00Z",
+            "last_contact": {"at": "2026-12-21T10:00:00Z", "outcome": None},
+        }
+    )
+    run_ingest_pipeline(
+        tenant_id="cobalt-springs",
+        client=InMemoryOrchardClient(members=[first.raw_payload, second.raw_payload]),
+    )
+    link = MemberLink.objects.get(tenant_id="cobalt-springs", member_key="SYN-LC-1")
+    link.golden_member.refresh_from_db()
+    assert link.golden_member.last_contact_outcome == ""

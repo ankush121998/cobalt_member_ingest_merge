@@ -157,3 +157,35 @@ def test_http_client_reads_real_data_envelope_and_snapshot_date() -> None:
     rows = list(client.iter_members())
     assert [r["member_key"] for r in rows] == ["SYN-M-1", "SYN-M-2"]
     assert all(r["snapshot_date"] == "2026-12-21" for r in rows)
+
+
+def test_http_client_supports_v2_claims_records_envelope_and_custom_paths() -> None:
+    fc = FakeClock()
+    seen_paths = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/v2/members":
+            return httpx.Response(
+                200,
+                json={"schema_version": "2.0", "records": [{"member_id": "SYN-M-9"}]},
+            )
+        return httpx.Response(
+            200,
+            json={"schema_version": "2.0", "records": [{"claim_id": "CL-1"}]},
+        )
+
+    http_client = httpx.Client(base_url="https://orchard.test", transport=httpx.MockTransport(handler))
+    client = OrchardHTTPClient(
+        "https://orchard.test",
+        members_path="/v2/members",
+        claims_path="/v2/claims/recent",
+        http_client=http_client,
+        clock=fc.clock,
+        sleeper=fc.sleep,
+    )
+    members = list(client.iter_members())
+    claims = client.fetch_recent_claims()
+    assert seen_paths == ["/v2/members", "/v2/claims/recent"]
+    assert members == [{"member_id": "SYN-M-9", "schema_version": "2.0"}]
+    assert claims == [{"claim_id": "CL-1", "schema_version": "2.0"}]
